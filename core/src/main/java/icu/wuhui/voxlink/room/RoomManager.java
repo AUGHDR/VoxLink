@@ -825,6 +825,7 @@ if (roomData.has("gameVersion") && !roomData.get("gameVersion").isJsonNull()) {
                         this.startHeartbeat();
                         this.startSignalPoll();
                         this.topologyClient.onRoomJoined(normalizedCode, clientToken, false, clientId, 0);
+                        LogUploadManager.reportStatus();
                         if (roomInfo.isHappyLink()) {
                            VoxLinkMod.LOGGER.info("[joinRoom] Relay-tunnel room: fedAddress={}", roomInfo.getFedAddress());
                            this.connectionManager.connectFed(state);

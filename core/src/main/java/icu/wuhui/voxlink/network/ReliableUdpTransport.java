@@ -1056,9 +1056,13 @@ public class ReliableUdpTransport implements AutoCloseable {
          data[2] = 4;
          writeInt32(data, 3, 0);
          writeInt32(data, 7, this.nextExpectedSeq.get());
-         this.enqueueSend(this.finalizeFrame(data));
+         byte[] framed = this.finalizeFrame(data);
+         // ACK 是延迟敏感的纯控制帧: 直发跳过 50ms 批量队列(此前每包 ACK 平均多等 25ms、
+         // 最坏 50ms, 双向叠加即 RTT +50~100ms)。UdpPath.Codec 约定线程安全、
+         // DatagramSocket.send 线程安全, 且 ACK 为幂等累积确认, 与 DATA 乱序无害。
+         this.sendOnPrimary(framed);
       } catch (Exception e) {
-         LOGGER.debug("[ReliableUdp] ACK build failed: {}", e.getMessage());
+         LOGGER.debug("[ReliableUdp] ACK build/send failed: {}", e.getMessage());
       }
    }
 

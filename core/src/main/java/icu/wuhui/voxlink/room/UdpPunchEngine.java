@@ -110,6 +110,7 @@ public final class UdpPunchEngine {
 
 
       cm.activeHolePunchers.clear();
+      UdpHolePuncher.clearAllSessionHits();
 
    }
    static void clearHostPunchingState(ConnectionManager cm) {
@@ -188,6 +189,7 @@ public final class UdpPunchEngine {
 
 
       cm.activeHolePunchers.clear();
+      UdpHolePuncher.clearAllSessionHits();
       cm.clearHostPunchContexts();
 
       if (cm.dualRaceActive && !cm.terracottaWon) {
@@ -247,6 +249,7 @@ public final class UdpPunchEngine {
 
 
       cm.activeHolePunchers.clear();
+      UdpHolePuncher.clearAllSessionHits();
       cm.clearHostPunchContexts();
 
    }

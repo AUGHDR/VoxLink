@@ -2,6 +2,8 @@ package icu.wuhui.voxlink.uuid;
 
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
+import icu.wuhui.voxlink.platform.ClientInfo;
+import java.io.File;
 import java.lang.reflect.Type;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -11,6 +13,8 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpClient.Version;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -35,21 +39,19 @@ public class UUIDPolicyManager {
       }
    });
    private static final Map<String, String> policyMap = new ConcurrentHashMap<>();
+   private static final Map<String, UUID> stableMap = new ConcurrentHashMap<>();
+   private static volatile boolean stableLoaded = false;
    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder().connectTimeout(HTTP_CONNECT_TIMEOUT).version(Version.HTTP_1_1).build();
    private static final Map<String, Long> lastFetchTime = new ConcurrentHashMap<>();
    private static final long FETCH_COOLDOWN_MS = 60000L;
 
    public static UUID hookEntry(String playerName) {
       String policy = policyMap.getOrDefault(playerName, policyMap.getOrDefault("*", null));
-      if (policy == null) {
-         return null;
-      }
-
       if ("offline".equals(policy)) {
          return null;
       }
 
-      if (policy.matches("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) {
+      if (policy != null && policy.matches("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) {
          try {
             return UUID.fromString(policy);
          } catch (IllegalArgumentException e) {
@@ -59,8 +61,62 @@ public class UUIDPolicyManager {
          UUID cached = uuidCache.get(playerName);
          return cached != null ? cached : fetchOfficialUUIDSync(playerName);
       } else {
+         return stableOfflineUUID(playerName);
+      }
+   }
+
+   // 同名跨启动稳定UUID,防玩家数据分裂
+   public static synchronized UUID stableOfflineUUID(String playerName) {
+      if (playerName == null || playerName.isEmpty()) {
          return null;
       }
+
+      if (!stableLoaded) {
+         stableLoaded = true;
+         try {
+            Path p = stableFile();
+            if (Files.exists(p)) {
+               Type type = (new TypeToken<Map<String, String>>() {}).getType();
+               Map<String, String> data = (Map<String, String>)GSON.fromJson(Files.readString(p, StandardCharsets.UTF_8), type);
+               if (data != null) {
+                  for (Entry<String, String> e : data.entrySet()) {
+                     try {
+                        stableMap.put(e.getKey(), UUID.fromString(e.getValue()));
+                     } catch (Exception ignored) {
+                     }
+                  }
+               }
+            }
+         } catch (Exception e) {
+            LOGGER.debug("Stable UUID load failed: {}", e.getMessage());
+         }
+      }
+
+      UUID known = stableMap.get(playerName);
+      if (known != null) {
+         return known;
+      }
+
+      UUID derived = UUID.nameUUIDFromBytes(("OfflinePlayer:" + playerName).getBytes(StandardCharsets.UTF_8));
+      stableMap.put(playerName, derived);
+      try {
+         Path p = stableFile();
+         Files.createDirectories(p.getParent());
+         Map<String, String> out = new LinkedHashMap<>();
+         for (Entry<String, UUID> e : stableMap.entrySet()) {
+            out.put(e.getKey(), e.getValue().toString());
+         }
+         Files.writeString(p, GSON.toJson(out), StandardCharsets.UTF_8);
+      } catch (Exception e) {
+         LOGGER.debug("Stable UUID save failed: {}", e.getMessage());
+      }
+
+      return derived;
+   }
+
+   private static Path stableFile() {
+      File dir = new File(ClientInfo.gameDir(), "voxlink");
+      return new File(dir, "uuid_policy.json").toPath();
    }
 
    private static UUID fetchOfficialUUIDSync(String playerName) {

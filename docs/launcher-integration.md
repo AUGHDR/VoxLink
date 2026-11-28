@@ -3,7 +3,7 @@
 > 本文档面向第三方启动器（如 KAMUCL，Electron/JS 技术栈）对接 VoxLink 联机服务。
 > 目标读者是 AI 助手：按 §0 任务清单执行；所有对接细节以本文档为权威，参考实现一律读
 > §8 列出的 GitHub 源码文件（只读参考，**不得修改 VoxLink 仓库**）。
-> 参考实现基线：**VoxLink 1.1.9**（`fabric/1.20_1.20.1`）。
+> 参考实现基线：**VoxLink 1.1.9**（`mods/fabric/1.20_1.20.1`）。
 >
 > - 信令 HTTP 信封：`{"success":bool,"data":?,"error":?,"message":?,"position"?,"retryAfter"?}`，
 >   非 2xx 时 `error` 为机器可读错误码；429 → `RATE_LIMITED`（带 `retryAfter`）
@@ -43,7 +43,7 @@
 
 ## 1. 相关链接（8 个，权威来源）
 
-来源：[`RelatedLinksScreen.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/ui/RelatedLinksScreen.java)
+来源：[`RelatedLinksScreen.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/ui/RelatedLinksScreen.java)
 （名称 i18n 键：`assets/voxlink/lang/*.json` 的 `voxlink.links.*`，13 语言齐全）
 
 | key | 名称 | URL |
@@ -168,7 +168,7 @@
 
 限制：`mods` ≤ 256 条、整个 manifest ≤ 128KB（超出截断/拒绝）、缓存 TTL 600s。
 
-### 3.4 房主清单构建算法（严格参考 [`ModSyncManifestService.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncManifestService.java)）
+### 3.4 房主清单构建算法（严格参考 [`ModSyncManifestService.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncManifestService.java)）
 
 1. 枚举所选实例 mods 目录 jar，逐个算 sha1；
 2. `POST https://api.modrinth.com/v2/version_files`，body `{"hashes":[…],"algorithm":"sha1"}`，
@@ -182,7 +182,7 @@
 5. User-Agent 带产品标识（如 `KAMUCL-App/<版本>`）；HTTP 429 按 `Retry-After` 退避；
    4xx 永久失败不重试；5xx/网络错误重试 3 次（1s/3s 退避）。
 
-### 3.5 房客侧 diff（严格参考 [`ModSyncGuestService.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncGuestService.java)）
+### 3.5 房客侧 diff（严格参考 [`ModSyncGuestService.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncGuestService.java)）
 
 - 本地 mods（含 `.jar.disabled`）算 sha1 集合与清单对比；
 - sha1 命中=已安装；disabled 命中=已装但被禁用（提示手动启用）；
@@ -455,31 +455,31 @@ channelBind 全在后台执行器（离信令分发线程）→ 建 RUDP transpo
 
 | 文件 | 内容 |
 |------|------|
-| [`network/StdTurnClient.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/StdTurnClient.java) | **标准 TURN 协议栈全文（零 MC 依赖，逐语句照抄对象）** |
-| [`network/TicketClient.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/TicketClient.java) | 工单客户端全文（零 MC 依赖） |
-| [`room/ConnectionManager.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/room/ConnectionManager.java) | stdTurn/host/guest 流程、时序预算、后台升级监视器、红线 |
-| [`ui/RelatedLinksScreen.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/ui/RelatedLinksScreen.java) | 8 链接权威来源 |
-| [`modsync/ModSyncManifestService.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncManifestService.java) | 房主两档构建+本地缓存+按需应答 |
-| [`modsync/ModSyncEntry.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncEntry.java) | manifest Entry 结构 |
-| [`modsync/ModSyncGuestService.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncGuestService.java) | 房客门控/diff/重试预算/门控可见化 |
-| [`modsync/ModSyncSelectScreen.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncSelectScreen.java) | 房客选择界面参考 |
-| [`modsync/ModrinthClient.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModrinthClient.java) | MR API 客户端（分块降级/429/校验） |
-| [`network/SignalingClient.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/SignalingClient.java) | 端点路由表（HTTP 契约同源）、loader 如实上报 |
-| [`network/SignalingWsTransport.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/SignalingWsTransport.java) | WS 优先信令传输（35s 判死+15s 主动 ping+退避） |
-| [`network/TurnTcpChannel.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/TurnTcpChannel.java) | TURN **v1** TCP 兜底 shim（std TURN 不用） |
-| [`network/TurnRelayClient.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/TurnRelayClient.java) | TURN v1 客户端（BIND/保活/TCP 降级）、NodeInfo.stdTurnPort |
-| [`network/ReliableUdpTransport.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/ReliableUdpTransport.java) | RUDP（1374 分块、重绑帧长门、心跳判死） |
-| [`network/NatLabels.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/NatLabels.java) | NAT 显示名归一（纯显示层） |
-| [`network/TcpHolePuncher.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/TcpHolePuncher.java) | TCP 双向 SimOpen 打洞 |
-| [`network/PunchProfile.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/PunchProfile.java) | NAT 分级/漂移预测/五套模板/describeInstance |
-| [`ui/TicketListScreen.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/ui/TicketListScreen.java) | 工单列表界面参考 |
-| [`ui/TicketDetailScreen.java`](../fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/ui/TicketDetailScreen.java) | 工单详情/追问/撤回界面参考 |
+| [`network/StdTurnClient.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/StdTurnClient.java) | **标准 TURN 协议栈全文（零 MC 依赖，逐语句照抄对象）** |
+| [`network/TicketClient.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/TicketClient.java) | 工单客户端全文（零 MC 依赖） |
+| [`room/ConnectionManager.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/room/ConnectionManager.java) | stdTurn/host/guest 流程、时序预算、后台升级监视器、红线 |
+| [`ui/RelatedLinksScreen.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/ui/RelatedLinksScreen.java) | 8 链接权威来源 |
+| [`modsync/ModSyncManifestService.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncManifestService.java) | 房主两档构建+本地缓存+按需应答 |
+| [`modsync/ModSyncEntry.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncEntry.java) | manifest Entry 结构 |
+| [`modsync/ModSyncGuestService.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncGuestService.java) | 房客门控/diff/重试预算/门控可见化 |
+| [`modsync/ModSyncSelectScreen.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModSyncSelectScreen.java) | 房客选择界面参考 |
+| [`modsync/ModrinthClient.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/modsync/ModrinthClient.java) | MR API 客户端（分块降级/429/校验） |
+| [`network/SignalingClient.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/SignalingClient.java) | 端点路由表（HTTP 契约同源）、loader 如实上报 |
+| [`network/SignalingWsTransport.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/SignalingWsTransport.java) | WS 优先信令传输（35s 判死+15s 主动 ping+退避） |
+| [`network/TurnTcpChannel.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/TurnTcpChannel.java) | TURN **v1** TCP 兜底 shim（std TURN 不用） |
+| [`network/TurnRelayClient.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/TurnRelayClient.java) | TURN v1 客户端（BIND/保活/TCP 降级）、NodeInfo.stdTurnPort |
+| [`network/ReliableUdpTransport.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/ReliableUdpTransport.java) | RUDP（1374 分块、重绑帧长门、心跳判死） |
+| [`network/NatLabels.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/NatLabels.java) | NAT 显示名归一（纯显示层） |
+| [`network/TcpHolePuncher.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/TcpHolePuncher.java) | TCP 双向 SimOpen 打洞 |
+| [`network/PunchProfile.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/PunchProfile.java) | NAT 分级/漂移预测/五套模板/describeInstance |
+| [`ui/TicketListScreen.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/ui/TicketListScreen.java) | 工单列表界面参考 |
+| [`ui/TicketDetailScreen.java`](../mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/ui/TicketDetailScreen.java) | 工单详情/追问/撤回界面参考 |
 
 ## 9. 打洞引擎常量验收表（逐值核对，禁止改动数值）
 
 > 本表是打洞引擎移植的**验收标准**：下列常量必须以相同数值出现在启动器实现中。
 > 改动任何一个数值、或以自造函数替代任何机制，都视为未完成。
-> 权威来源：`fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/` 下对应文件。
+> 权威来源：`mods/fabric/1.20_1.20.1/src/main/java/icu/wuhui/voxlink/network/` 下对应文件。
 > 1.1.9 已逐值复核：本表自 1.1.7 起零数值变化。
 
 **1.1.9 三处机制修正（与 §2B#8 一致，实现时同步）**：

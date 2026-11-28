@@ -53,6 +53,10 @@ public class UdpHolePuncher {
    private volatile Mac authMac;
    private final AtomicBoolean punching = new AtomicBoolean(false);
    private final AtomicBoolean holeOpen = new AtomicBoolean(false);
+   // 会话级停止信号: 同一目标只要任一 puncher 命中, 其余并行打洞引擎立即收敛。
+   // 线上实测(S4M4VQ)命中后仍有 6 个 local port 各扫 61~92 轮, 纯属重复劳动。
+   private volatile String sessionHitKey;
+   private volatile AtomicBoolean sessionHitFlag;
    private final AtomicBoolean remoteReceived = new AtomicBoolean(false);
    private final AtomicBoolean localConfirmed = new AtomicBoolean(false);
    private final AtomicBoolean completed = new AtomicBoolean(false);
@@ -79,6 +83,55 @@ public class UdpHolePuncher {
    private static long punchStartLastInfoMs = 0L;
    private static String multiPortLastInfoKey = "";
    private static long multiPortLastInfoMs = 0L;
+   // 会话级命中注册表: 键=对端 "ip:port", 值=本连接会话是否已有引擎打通。
+   // 同一对端会有正向/反向/多端口等多个并行引擎, 任一命中后其余引擎无需继续烧包。
+   // 生命周期由引用计数管理: 所有 puncher(含命中者)结束都会递减, 归零即清空,
+   // 因此同一对端重连不会继承上一会话的"已命中"标志; 整组停止时另有 clearAllSessionHits 兜底。
+   private static final ConcurrentHashMap<String, AtomicBoolean> SESSION_HIT = new ConcurrentHashMap<>();
+   private static final ConcurrentHashMap<String, Integer> SESSION_HIT_REFS = new ConcurrentHashMap<>();
+
+   private static void acquireSessionHit(InetAddress addr, int port, UdpHolePuncher self) {
+      if (addr == null || port <= 0) {
+         return;
+      }
+      String key = addr.getHostAddress() + ":" + port;
+      SESSION_HIT_REFS.merge(key, 1, Integer::sum);
+      self.sessionHitKey = key;
+      self.sessionHitFlag = SESSION_HIT.computeIfAbsent(key, k -> new AtomicBoolean(false));
+   }
+
+   private static void releaseSessionHit(String key) {
+      if (key == null) {
+         return;
+      }
+      SESSION_HIT_REFS.computeIfPresent(key, (k, v) -> v <= 1 ? null : v - 1);
+      if (!SESSION_HIT_REFS.containsKey(key)) {
+         SESSION_HIT.remove(key);
+      }
+   }
+
+   /** 整组停止(连接已建立/换 relay/退房)时强制清空, 防止跨会话残留。 */
+   public static void clearAllSessionHits() {
+      SESSION_HIT_REFS.clear();
+      SESSION_HIT.clear();
+   }
+
+   /** 命中时广播, 让同会话其余引擎收敛。 */
+   private void markSessionHit() {
+      AtomicBoolean f = this.sessionHitFlag;
+      if (f != null) {
+         f.set(true);
+      }
+   }
+
+   /** 发送线程每轮检查: 同会话其他引擎已命中且自身尚未命中 → 收敛。 */
+   private boolean sessionHitOther() {
+      if (this.holeOpen.get()) {
+         return false;
+      }
+      AtomicBoolean f = this.sessionHitFlag;
+      return f != null && f.get();
+   }
 
    public void setProfile(PunchProfile p) {
       this.profile = p;
@@ -384,6 +437,7 @@ public class UdpHolePuncher {
       }
 
       observeBlacklistedTarget(this.remoteAddress, targetPort);
+      acquireSessionHit(this.remoteAddress, targetPort, this);
 
       CompletableFuture<PunchResult> result = new CompletableFuture<>();
       this.activeResult = result;
@@ -547,6 +601,7 @@ public class UdpHolePuncher {
                                     if ((this.localConfirmed.get() || this.remoteReceived.get()) && wonFlag.compareAndSet(false, true) && this.completed.compareAndSet(false, true)) {
                                        this.holeOpen.set(true);
                                        this.punching.set(false);
+                                       this.markSessionHit();
                                        sp.socketTransferred = true;
                                        this.remoteAddress = from.getAddress();
                                        this.remotePort = from.getPort();
@@ -574,6 +629,7 @@ public class UdpHolePuncher {
                                     if ((this.localConfirmed.get() || this.remoteReceived.get()) && wonFlag.compareAndSet(false, true) && this.completed.compareAndSet(false, true)) {
                                        this.holeOpen.set(true);
                                        this.punching.set(false);
+                                       this.markSessionHit();
                                        sp.socketTransferred = true;
                                        this.remoteAddress = from.getAddress();
                                        this.remotePort = from.getPort();
@@ -626,7 +682,7 @@ public class UdpHolePuncher {
          int cycles = 0;
          long sendStartMs = System.currentTimeMillis();
 
-         while (this.punching.get() && !this.holeOpen.get() && cycles < maxTotalCycles) {
+         while (this.punching.get() && !this.holeOpen.get() && !this.sessionHitOther() && cycles < maxTotalCycles) {
             if (!skipFirewallCheck && cycles >= this.profile().firewallDetectCycles && !this.remoteReceived.get()) {
                long elapsed = System.currentTimeMillis() - sendStartMs;
                LOGGER.warn("[UdpHolePuncher] Multi-socket firewall check: sent {} cycles/{}ms no reply, UDP blocked, abort early", cycles, elapsed);
@@ -702,7 +758,16 @@ public class UdpHolePuncher {
          }
 
          LOGGER.info("[UdpHolePuncher] Multi-socket send end: cycles={}, holeOpen={}", cycles, this.holeOpen.get());
-         if (!this.holeOpen.get() && this.punching.get()) {
+         if (this.sessionHitOther()) {
+               // 同会话其他引擎已命中: 静默收敛。必须完成 future 否则调用方干等到超时;
+               // 用 CancellationException 而非失败结果, 避免误计入 PunchTuner 统计或拉黑刚打通的对端。
+               synchronized (completionLock) {
+                  if (this.completed.compareAndSet(false, true)) {
+                     this.punching.set(false);
+                     result.completeExceptionally(new CancellationException("superseded by session hit"));
+                  }
+               }
+            } else if (!this.holeOpen.get() && this.punching.get()) {
             synchronized (completionLock) {
                if (this.completed.compareAndSet(false, true)) {
                   this.punching.set(false);
@@ -722,6 +787,8 @@ public class UdpHolePuncher {
                   this.punching.set(false);
                   long elapsed = System.currentTimeMillis() - startTime;
                   result.complete(this.failAndRecord(socketsTried, recvPunchCounter[0], recvAckCounter[0], elapsed, false));
+                  releaseSessionHit(this.sessionHitKey);
+      this.sessionHitKey = null;
                }
             }
          }
@@ -921,6 +988,8 @@ public class UdpHolePuncher {
          }
 
          observeBlacklistedTarget(this.remoteAddress, targetPorts.get(0));
+         acquireSessionHit(this.remoteAddress, targetPorts.get(0), this);
+
 
          CompletableFuture<PunchResult> result = new CompletableFuture<>();
          this.activeResult = result;
@@ -999,6 +1068,7 @@ public class UdpHolePuncher {
                               if ((this.localConfirmed.get() || this.remoteReceived.get()) && this.completed.compareAndSet(false, true)) {
                                  this.holeOpen.set(true);
                                  this.punching.set(false);
+                                 this.markSessionHit();
                                  this.socketTransferred = true;
                                  long elapsed = System.currentTimeMillis() - startTime;
                                  result.complete(PunchResult.success(this.socket, socketsTried, recvPunchCounter[0], recvAckCounter[0], 0, elapsed));
@@ -1012,6 +1082,7 @@ public class UdpHolePuncher {
                               if ((this.localConfirmed.get() || this.remoteReceived.get()) && this.completed.compareAndSet(false, true)) {
                                  this.holeOpen.set(true);
                                  this.punching.set(false);
+                                 this.markSessionHit();
                                  this.socketTransferred = true;
                                  long elapsed = System.currentTimeMillis() - startTime;
                                  result.complete(PunchResult.success(this.socket, socketsTried, recvPunchCounter[0], recvAckCounter[0], 0, elapsed));
@@ -1051,7 +1122,7 @@ public class UdpHolePuncher {
                   new Object[]{this.remoteAddress.getHostAddress(), targetPorts, this.socket.getLocalPort()}
                );
 
-               while (this.punching.get() && !this.holeOpen.get() && cyclesPerformed < maxTotalCycles) {
+               while (this.punching.get() && !this.holeOpen.get() && !this.sessionHitOther() && cyclesPerformed < maxTotalCycles) {
                   if (cyclesPerformed >= maxTotalCycles * 4 / 5 && !this.remoteReceived.get()) {
                      long elapsed = System.currentTimeMillis() - sendStartMs;
                      LOGGER.debug("[UdpHolePuncher] Multi-port no reply after {} cycles/{}ms, continue until timeout (peer may be offline)", cyclesPerformed, elapsed);
@@ -1076,7 +1147,16 @@ public class UdpHolePuncher {
                   "[UdpHolePuncher] Multi-port send thread end: cycles={}, holeOpen={}, punching={}",
                   new Object[]{cyclesPerformed, this.holeOpen.get(), this.punching.get()}
                );
-               if (!this.holeOpen.get() && this.punching.get()) {
+               if (this.sessionHitOther()) {
+               // 同会话其他引擎已命中: 静默收敛。必须完成 future 否则调用方干等到超时;
+               // 用 CancellationException 而非失败结果, 避免误计入 PunchTuner 统计或拉黑刚打通的对端。
+               synchronized (completionLock) {
+                  if (this.completed.compareAndSet(false, true)) {
+                     this.punching.set(false);
+                     result.completeExceptionally(new CancellationException("superseded by session hit"));
+                  }
+               }
+            } else if (!this.holeOpen.get() && this.punching.get()) {
                   synchronized (completionLock) {
                      if (this.completed.compareAndSet(false, true)) {
                         this.punching.set(false);
@@ -1127,6 +1207,8 @@ public class UdpHolePuncher {
       }
 
       observeBlacklistedTarget(this.remoteAddress, basePort);
+      acquireSessionHit(this.remoteAddress, basePort, this);
+
 
       CompletableFuture<PunchResult> result = new CompletableFuture<>();
       this.activeResult = result;
@@ -1192,6 +1274,7 @@ public class UdpHolePuncher {
                            if ((this.localConfirmed.get() || this.remoteReceived.get()) && this.completed.compareAndSet(false, true)) {
                               this.holeOpen.set(true);
                               this.punching.set(false);
+                              this.markSessionHit();
                               this.socketTransferred = true;
                               long elapsed = System.currentTimeMillis() - startTime;
                               result.complete(PunchResult.success(this.socket, 1, recvPunchCounter[0], recvAckCounter[0], 0, elapsed));
@@ -1205,6 +1288,7 @@ public class UdpHolePuncher {
                            if ((this.localConfirmed.get() || this.remoteReceived.get()) && this.completed.compareAndSet(false, true)) {
                               this.holeOpen.set(true);
                               this.punching.set(false);
+                              this.markSessionHit();
                               this.socketTransferred = true;
                               long elapsed = System.currentTimeMillis() - startTime;
                               result.complete(PunchResult.success(this.socket, 1, recvPunchCounter[0], recvAckCounter[0], 0, elapsed));
@@ -1244,7 +1328,7 @@ public class UdpHolePuncher {
                new Object[]{this.remoteAddress != null ? this.remoteAddress.getHostAddress() : "null", this.remotePort, portRange, this.socket.getLocalPort()}
             );
 
-            while (this.punching.get() && !this.holeOpen.get() && cyclesPerformed < maxTotalCycles) {
+            while (this.punching.get() && !this.holeOpen.get() && !this.sessionHitOther() && cyclesPerformed < maxTotalCycles) {
                if (portPrediction) {
                   int currentRange;
                   if (useFixedRange) {
@@ -1300,7 +1384,16 @@ public class UdpHolePuncher {
                "[UdpHolePuncher] Send thread end: cyclesPerformed={}, holeOpen={}, punching={}",
                new Object[]{cyclesPerformed, this.holeOpen.get(), this.punching.get()}
             );
-            if (!this.holeOpen.get() && this.punching.get()) {
+            if (this.sessionHitOther()) {
+               // 同会话其他引擎已命中: 静默收敛。必须完成 future 否则调用方干等到超时;
+               // 用 CancellationException 而非失败结果, 避免误计入 PunchTuner 统计或拉黑刚打通的对端。
+               synchronized (completionLock) {
+                  if (this.completed.compareAndSet(false, true)) {
+                     this.punching.set(false);
+                     result.completeExceptionally(new CancellationException("superseded by session hit"));
+                  }
+               }
+            } else if (!this.holeOpen.get() && this.punching.get()) {
                synchronized (completionLock) {
                   if (this.completed.compareAndSet(false, true)) {
                      this.punching.set(false);
@@ -1548,6 +1641,9 @@ public class UdpHolePuncher {
          }
       }
 
+      releaseSessionHit(this.sessionHitKey);
+      this.sessionHitKey = null;
+
       ScheduledFuture<?> tf = this.timeoutFuture;
       if (tf != null) {
          tf.cancel(false);
@@ -1591,6 +1687,9 @@ public class UdpHolePuncher {
             r.completeExceptionally(new CancellationException("punch stopped"));
          }
       }
+
+      releaseSessionHit(this.sessionHitKey);
+      this.sessionHitKey = null;
 
       ScheduledFuture<?> tf = this.timeoutFuture;
       if (tf != null) {
@@ -1724,6 +1823,9 @@ public class UdpHolePuncher {
          }
       }
 
+      releaseSessionHit(this.sessionHitKey);
+      this.sessionHitKey = null;
+
       ScheduledFuture<?> tf = this.timeoutFuture;
       if (tf != null) {
          tf.cancel(false);
@@ -1813,6 +1915,7 @@ public class UdpHolePuncher {
                               if (this.localConfirmed.get() && wonFlag.compareAndSet(false, true) && this.completed.compareAndSet(false, true)) {
                                  this.holeOpen.set(true);
                                  this.punching.set(false);
+                                 this.markSessionHit();
                                  sp.socketTransferred = true;
                                  this.remoteAddress = packet.getAddress();
                                  this.remotePort = packet.getPort();
@@ -1829,6 +1932,7 @@ public class UdpHolePuncher {
                               if (this.remoteReceived.get() && wonFlag.compareAndSet(false, true) && this.completed.compareAndSet(false, true)) {
                                  this.holeOpen.set(true);
                                  this.punching.set(false);
+                                 this.markSessionHit();
                                  sp.socketTransferred = true;
                                  this.remoteAddress = packet.getAddress();
                                  this.remotePort = packet.getPort();
@@ -1869,7 +1973,7 @@ public class UdpHolePuncher {
          int cycles = 0;
          long sendStartMs = System.currentTimeMillis();
 
-         while (this.punching.get() && !this.holeOpen.get() && cycles < maxTotalCycles) {
+         while (this.punching.get() && !this.holeOpen.get() && !this.sessionHitOther() && cycles < maxTotalCycles) {
             if (!skipFirewallCheck && cycles >= this.profile().firewallDetectCycles && !this.remoteReceived.get()) {
                long elapsed = System.currentTimeMillis() - sendStartMs;
                LOGGER.warn("[UdpHolePuncher] Multi-socket firewall check (Legacy): sent {} cycles/{}ms no reply, UDP blocked", cycles, elapsed);
@@ -1903,7 +2007,16 @@ public class UdpHolePuncher {
             }
          }
 
-         if (!this.holeOpen.get() && this.punching.get()) {
+         if (this.sessionHitOther()) {
+               // 同会话其他引擎已命中: 静默收敛。必须完成 future 否则调用方干等到超时;
+               // 用 CancellationException 而非失败结果, 避免误计入 PunchTuner 统计或拉黑刚打通的对端。
+               synchronized (completionLock) {
+                  if (this.completed.compareAndSet(false, true)) {
+                     this.punching.set(false);
+                     result.completeExceptionally(new CancellationException("superseded by session hit"));
+                  }
+               }
+            } else if (!this.holeOpen.get() && this.punching.get()) {
             synchronized (completionLock) {
                if (this.completed.compareAndSet(false, true)) {
                   this.punching.set(false);
@@ -1923,6 +2036,8 @@ public class UdpHolePuncher {
                   this.punching.set(false);
                   long elapsed = System.currentTimeMillis() - startTime;
                   result.complete(this.failAndRecord(socketsTried, recvPunchCounter[0], recvAckCounter[0], elapsed, false));
+                  releaseSessionHit(this.sessionHitKey);
+      this.sessionHitKey = null;
                }
             }
          }

@@ -37,9 +37,18 @@ public class P2PBridge {
    private static final int AWAIT_FINAL_SEC = 1;
    private static final int RETRY_DELAY_MS = 500;
    private static final int FIRST_PACKET_WATCHDOG_MS = 30000;
-   // host 桥连本地 MC 服务器的有界重试窗口：窗口内每 1s 重试一次，期间保持 P2P 传输存活
+   // host 桥连本地 MC 服务器的有界重试窗口：窗口内退避重试，期间保持 P2P 传输存活。
+   // 线上实测 9A73WZ 等固定 1s×10 次 = 9 秒纯等；开世界竞态多数在前几百毫秒内解决，
+   // 故改为前密后疏（100/200/400/800/1000...），首次就绪发现最快 100ms，总窗口仍为 10s。
    private static final int MC_CONNECT_RETRY_WINDOW_MS = 10000;
    private static final int MC_CONNECT_RETRY_INTERVAL_MS = 1000;
+   private static final int MC_CONNECT_RETRY_FIRST_MS = 100;
+
+   /** 第 n 次(1起)重试前应等待的毫秒数：100/200/400/800，封顶 1000。 */
+   private static int mcRetryDelayMs(int attempt) {
+      int shift = Math.min(Math.max(attempt - 1, 0), 4);
+      return Math.min(MC_CONNECT_RETRY_FIRST_MS << shift, MC_CONNECT_RETRY_INTERVAL_MS);
+   }
    // 建桥后首包 read<=0 的宽限期：短窗口内不判死，周期性重试读取
    private static final int FIRST_PACKET_EOF_GRACE_MS = 10000;
    private static final int WATCHDOG_POLL_INTERVAL_MS = 500;
@@ -157,10 +166,10 @@ public class P2PBridge {
                   }
 
                   LOGGER.warn("P2P host bridge MC server port {} not ready (attempt {}): {}, retrying in {}ms",
-                     minecraftPort, mcAttempt, ce.getMessage(), MC_CONNECT_RETRY_INTERVAL_MS);
+                     minecraftPort, mcAttempt, ce.getMessage(), mcRetryDelayMs(mcAttempt));
 
                   try {
-                     Thread.sleep((long)MC_CONNECT_RETRY_INTERVAL_MS);
+                     Thread.sleep((long)mcRetryDelayMs(mcAttempt));
                   } catch (InterruptedException ie) {
                      Thread.currentThread().interrupt();
                      throw new IOException("interrupted while waiting for MC server port", ie);
@@ -1695,12 +1704,12 @@ public class P2PBridge {
 
             LOGGER.warn(
                "UDP host bridge for client {} local MC server on port {} not ready (attempt {}, window={}ms): {}, retrying in {}ms",
-               new Object[]{clientId, mcPort, attempt, MC_CONNECT_RETRY_WINDOW_MS, e.getMessage(), MC_CONNECT_RETRY_INTERVAL_MS}
+               new Object[]{clientId, mcPort, attempt, MC_CONNECT_RETRY_WINDOW_MS, e.getMessage(), mcRetryDelayMs(attempt)}
             );
          }
 
          try {
-            Thread.sleep((long)MC_CONNECT_RETRY_INTERVAL_MS);
+            Thread.sleep((long)mcRetryDelayMs(attempt));
          } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             return null;

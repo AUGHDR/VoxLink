@@ -288,7 +288,7 @@ public final class LogUploadManager
       ClientThread.runOnClientThread(() -> ChatSink.chat(Text.translatable("voxlink.log_upload.uploaded")));
    }
 
-   private static void reportStatus()
+   public static void reportStatus()
    {
       boolean enabled = LogUploadState.isLogUploadEnabled();
       JsonObject body = new JsonObject();
@@ -438,6 +438,7 @@ public final class LogUploadManager
             .header("X-Log-Code", code)
             .header("X-Log-Name", playerName)
             .header("X-Log-Version", VoxLinkMod.MOD_VERSION)
+            .header("X-Log-Client-Type", "mod")
             .header("X-Log-Duration-Ms", String.valueOf(durationMs))
             .timeout(Duration.ofMillis(SHUTDOWN_UPLOAD_TIMEOUT_MS))
             .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
@@ -540,6 +541,7 @@ public final class LogUploadManager
          .header("X-Log-Code", code)
          .header("X-Log-Name", playerName == null ? "" : playerName)
          .header("X-Log-Version", VoxLinkMod.MOD_VERSION)
+         .header("X-Log-Client-Type", "mod")
          .header("X-Log-Duration-Ms", String.valueOf(durationMs))
          .timeout(Duration.ofMillis(client().connectTimeout().orElse(Duration.ofSeconds(10)).toMillis()))
          .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
